@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +81,7 @@ type app struct {
 	bindingRoot string
 	probes      []namedProbe
 	ready       atomic.Bool // set once every binding has answered
+	roundTrips  sync.Map    // store name to its latest round trip in ms
 
 	mu      sync.Mutex
 	pg      *pgxpool.Pool // cached after first successful connect
@@ -673,6 +676,16 @@ func main() {
 		IdleTimeout:  120 * time.Second,
 	}
 
+	// The platform scrapes 9090 by default. It is not the routed port, so visitors can't reach it.
+	metricsMux := http.NewServeMux()
+	metricsMux.HandleFunc("GET /metrics", a.handleMetrics)
+	metricsSrv := &http.Server{Addr: ":9090", Handler: metricsMux, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+	go func() {
+		if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("metrics server", "err", err)
+		}
+	}()
+
 	slog.Info("demo-api starting", "port", port)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -686,6 +699,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	_ = metricsSrv.Shutdown(shutdownCtx)
 	if a.pg != nil {
 		a.pg.Close()
 	}
@@ -733,9 +747,9 @@ func (a *app) handleRoot(w http.ResponseWriter, r *http.Request) {
 		if i.Status != "ok" {
 			ready = false
 		}
-		// Launchpad reads these lines back from Loki to show each store's usual time.
 		if m := roundTrip.FindStringSubmatch(i.Detail); i.Status == "ok" && m != nil {
-			slog.Info("store round trip", "store", i.Name, "ms", m[1])
+			ms, _ := strconv.Atoi(m[1])
+			a.roundTrips.Store(i.Name, ms)
 		}
 	}
 	workspace := podNamespace()
@@ -753,6 +767,19 @@ func (a *app) handleRoot(w http.ResponseWriter, r *http.Request) {
 		Ready:        ready,
 		Integrations: wired,
 	})
+}
+
+// handleMetrics serves the latest round trip to each store as Prometheus text.
+// Launchpad reads these back to show each store's usual time.
+func (a *app) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = io.WriteString(w, "# HELP demo_store_round_trip_seconds Latest round trip to each data store.\n"+
+		"# TYPE demo_store_round_trip_seconds gauge\n")
+	for _, p := range a.probes {
+		if ms, ok := a.roundTrips.Load(p.name); ok {
+			_, _ = fmt.Fprintf(w, "demo_store_round_trip_seconds{store=%q} %g\n", p.name, float64(ms.(int))/1000)
+		}
+	}
 }
 
 func envOrDefault(key, def string) string {

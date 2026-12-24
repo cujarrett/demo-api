@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,24 +58,21 @@ func TestHandleRoot_FiltersNotConfiguredAndReportsReady(t *testing.T) {
 	}
 }
 
-// Launchpad's baseline query matches this exact text.
-func TestHandleRoot_LogsRoundTrips(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
-
+// Launchpad's baseline query matches this metric name and label.
+func TestHandleMetrics_ServesRoundTrips(t *testing.T) {
 	a := fakeApp(
 		integrationStatus{Name: "Object Storage", Status: "ok", Detail: "wrote, read, and deleted object (215ms)"},
 		integrationStatus{Name: "Cache", Status: "starting", Detail: "waiting for cache"},
 	)
 	a.handleRoot(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	rec := httptest.NewRecorder()
+	a.handleMetrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
-	if want := `msg="store round trip" store="Object Storage" ms=215`; !strings.Contains(logs.String(), want) {
-		t.Errorf("logs = %q, want %q", logs.String(), want)
+	if want := `demo_store_round_trip_seconds{store="Object Storage"} 0.215` + "\n"; !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("metrics = %q, want %q", rec.Body.String(), want)
 	}
-	if n := strings.Count(logs.String(), "store round trip"); n != 1 {
-		t.Errorf("logged %d round trips, want 1", n)
+	if strings.Contains(rec.Body.String(), "Cache") {
+		t.Error("a store that has not answered should have no time")
 	}
 }
 
