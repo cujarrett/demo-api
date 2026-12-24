@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -76,6 +78,7 @@ type namedProbe struct {
 type app struct {
 	bindingRoot string
 	probes      []namedProbe
+	ready       atomic.Bool // set once every binding has answered
 
 	mu      sync.Mutex
 	pg      *pgxpool.Pool // cached after first successful connect
@@ -694,16 +697,28 @@ func main() {
 	}
 }
 
+// handleReadyz probes until every binding has answered once, then stays ready.
+// Kubernetes asks every 3 seconds, and each probe writes to AWS.
+// Sandbox cleanup removes AWS access before the app stops, so a later probe
+// would be blocked and raise a security alert.
 func (a *app) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if a.ready.Load() {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	for _, i := range a.checkIntegrations(r.Context()) {
 		if i.Status != "ok" && i.Status != "not_configured" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 	}
+	a.ready.Store(true)
 	w.WriteHeader(http.StatusOK)
 }
+
+// Each probe ends its detail with the time it took, such as "(9ms)".
+var roundTrip = regexp.MustCompile(`\((\d+)ms\)$`)
 
 func (a *app) handleRoot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -717,6 +732,10 @@ func (a *app) handleRoot(w http.ResponseWriter, r *http.Request) {
 		wired = append(wired, i)
 		if i.Status != "ok" {
 			ready = false
+		}
+		// Launchpad reads these lines back from Loki to show each store's usual time.
+		if m := roundTrip.FindStringSubmatch(i.Detail); i.Status == "ok" && m != nil {
+			slog.Info("store round trip", "store", i.Name, "ms", m[1])
 		}
 	}
 	workspace := podNamespace()

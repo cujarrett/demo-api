@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,6 +60,27 @@ func TestHandleRoot_FiltersNotConfiguredAndReportsReady(t *testing.T) {
 	}
 }
 
+// Launchpad's baseline query matches this exact text.
+func TestHandleRoot_LogsRoundTrips(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	a := fakeApp(
+		integrationStatus{Name: "Object Storage", Status: "ok", Detail: "wrote, read, and deleted object (215ms)"},
+		integrationStatus{Name: "Cache", Status: "starting", Detail: "waiting for cache"},
+	)
+	a.handleRoot(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if want := `msg="store round trip" store="Object Storage" ms=215`; !strings.Contains(logs.String(), want) {
+		t.Errorf("logs = %q, want %q", logs.String(), want)
+	}
+	if n := strings.Count(logs.String(), "store round trip"); n != 1 {
+		t.Errorf("logged %d round trips, want 1", n)
+	}
+}
+
 func TestHandleRoot_NotReadyWhenBackendStarting(t *testing.T) {
 	a := fakeApp(
 		integrationStatus{Name: "PostgreSQL", Status: "starting"},
@@ -97,6 +121,35 @@ func TestHandleReadyz(t *testing.T) {
 				t.Errorf("status = %d, want %d", rec.Code, tt.want)
 			}
 		})
+	}
+}
+
+// After the first success, /readyz must not call the bindings again.
+func TestHandleReadyz_StopsProbingOnceReady(t *testing.T) {
+	status, calls := "starting", 0
+	a := &app{probes: []namedProbe{{"Object Storage", func(context.Context) integrationStatus {
+		calls++
+		return integrationStatus{Status: status}
+	}}}}
+	get := func() int {
+		rec := httptest.NewRecorder()
+		a.handleReadyz(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return rec.Code
+	}
+
+	if code := get(); code != http.StatusServiceUnavailable {
+		t.Errorf("while starting: status = %d, want 503", code)
+	}
+	status = "ok"
+	if code := get(); code != http.StatusOK {
+		t.Errorf("once ok: status = %d, want 200", code)
+	}
+	status = "error"
+	if code := get(); code != http.StatusOK {
+		t.Errorf("after ready: status = %d, want 200", code)
+	}
+	if calls != 2 {
+		t.Errorf("probed %d times, want 2", calls)
 	}
 }
 
