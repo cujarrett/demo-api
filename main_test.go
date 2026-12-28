@@ -96,6 +96,14 @@ func TestHandleRoot_NotReadyWhenBackendStarting(t *testing.T) {
 	}
 }
 
+func TestHandleHealthz_NamesTheCopyThatAnswered(t *testing.T) {
+	rec := httptest.NewRecorder()
+	handleHealthz(copyID("cosmic-taco-api-6d4f9c-x7k2p"))(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != `{"copy":"x7k2p"}` {
+		t.Fatalf("healthz = %d %s, want 200 naming only the copy", rec.Code, got)
+	}
+}
+
 func TestHandleReadyz(t *testing.T) {
 	tests := []struct {
 		name     string

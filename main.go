@@ -656,10 +656,8 @@ func main() {
 	a := newApp(envOrDefault("SERVICE_BINDING_ROOT", "/bindings"))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.WriteHeader(http.StatusOK)
-	})
+	hostname, _ := os.Hostname()
+	mux.HandleFunc("GET /healthz", handleHealthz(copyID(hostname)))
 	mux.HandleFunc("GET /readyz", a.handleReadyz)
 	// {$} matches only the root, so scanner paths like /.env get 404.
 	mux.HandleFunc("GET /{$}", a.handleRoot)
@@ -708,6 +706,21 @@ func main() {
 	}
 	if a.nats != nil {
 		a.nats.Close()
+	}
+}
+
+// copyID is the random last part of a pod's name, such as x7k2p.
+func copyID(hostname string) string {
+	return hostname[strings.LastIndex(hostname, "-")+1:]
+}
+
+// handleHealthz says which copy of the app answered, so demo-spa can show them taking turns.
+// It calls no data store, so it is cheap to ask often.
+func handleHealthz(id string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"copy": id})
 	}
 }
 
