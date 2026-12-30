@@ -247,32 +247,6 @@ func TestProbeObjectStorage_DiscoversRefDirs(t *testing.T) {
 	}
 }
 
-func TestProbePostgres_DispatchesOnBindingShape(t *testing.T) {
-	root := t.TempDir()
-	// role-arn and no password → public-cloud IAM path, which reports starting
-	// until the sidecar writes the sql profile.
-	writeBinding(t, root, "sql", map[string]string{
-		"host": "db.abc.us-east-1.rds.amazonaws.com", "port": "5432",
-		"database": "foo", "username": "app", "role-arn": "arn:aws:iam::1:role/x",
-	})
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "missing"))
-
-	a := &app{bindingRoot: root}
-	got := a.probePostgres(context.Background())
-	if got.Status != "starting" {
-		t.Errorf("status = %q, want starting (IAM path, credentials pending)", got.Status)
-	}
-}
-
-func TestRegionFromHost(t *testing.T) {
-	if got := regionFromHost("foo.abc123.us-west-2.rds.amazonaws.com"); got != "us-west-2" {
-		t.Errorf("region = %q, want us-west-2", got)
-	}
-	if got := regionFromHost("postgres.e2e.svc.cluster.local"); got != "us-east-1" {
-		t.Errorf("region = %q, want us-east-1 fallback", got)
-	}
-}
-
 func TestPublishableSubject(t *testing.T) {
 	tests := []struct {
 		subjects []string

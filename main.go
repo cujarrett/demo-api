@@ -23,12 +23,10 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
-	rdsauth "github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
@@ -149,7 +147,10 @@ func (a *app) pgPool(ctx context.Context, b binding) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// probePostgres performs a real write/read round-trip: it appends a row to a
+// probePostgres treats an in-cluster and an AWS database the same. On AWS the pod's
+// sidecar listens on localhost and signs in, so the binding has the same keys.
+//
+// It performs a real write/read round-trip: it appends a row to a
 // visit-counter table and reads the running total back. The detail string is
 // the proof the integration works, not just that the port is open.
 func (a *app) probePostgres(ctx context.Context) integrationStatus {
@@ -157,9 +158,6 @@ func (a *app) probePostgres(ctx context.Context) integrationStatus {
 	b, ok := readBinding(a.bindingRoot, "sql")
 	if !ok {
 		return integrationStatus{Name: name, Status: "not_configured"}
-	}
-	if b["password"] == "" && b["role-arn"] != "" {
-		return a.probePostgresIAM(ctx, b)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -375,90 +373,6 @@ func (a *app) probeObjectStorage(ctx context.Context) integrationStatus {
 		Name:   name,
 		Status: "ok",
 		Detail: fmt.Sprintf("wrote, read, and deleted object (%dms)", time.Since(start).Milliseconds()),
-	}
-}
-
-// regionFromHost extracts the region from an AWS endpoint hostname like
-// {id}.{hash}.us-east-1.rds.amazonaws.com. Falls back to us-east-1, the only
-// region the platform provisions into.
-func regionFromHost(host string) string {
-	parts := strings.Split(host, ".")
-	if len(parts) >= 4 && parts[len(parts)-2] == "amazonaws" {
-		return parts[len(parts)-4]
-	}
-	return "us-east-1"
-}
-
-// probePostgresIAM handles public-cloud sql bindings (RDS IAM auth - no
-// password in the binding). It verifies the workload identity chain end to
-// end: STS credentials from the sidecar, then an RDS auth token. The RDS
-// endpoint is VPC-internal and normally unreachable from this cluster, so a
-// connect timeout still reports ok with an identity-verified detail; if the
-// endpoint ever becomes reachable, the probe upgrades to a full round-trip.
-func (a *app) probePostgresIAM(ctx context.Context, b binding) integrationStatus {
-	const name = "SQL Database"
-	if !hasProfile("sql") {
-		return integrationStatus{Name: name, Status: "starting", Detail: "service binding ready, waiting for credentials"}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
-	region := regionFromHost(b["host"])
-	cfg, err := awsProfileConfig(ctx, "sql", region)
-	if err != nil {
-		slog.Warn("sql iam probe failed", "op", "config", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "credential load failed"}
-	}
-	if _, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, nil); err != nil {
-		slog.Warn("sql iam probe failed", "op", "sts", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "STS identity check failed"}
-	}
-	port := b["port"]
-	if port == "" {
-		port = "5432"
-	}
-	endpoint := net.JoinHostPort(b["host"], port)
-	token, err := rdsauth.BuildAuthToken(ctx, endpoint, region, b["username"], cfg.Credentials)
-	if err != nil {
-		slog.Warn("sql iam probe failed", "op", "token", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "RDS auth token generation failed"}
-	}
-
-	connCtx, connCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer connCancel()
-	dsn := (&url.URL{
-		Scheme:   "postgres",
-		User:     url.UserPassword(b["username"], token),
-		Host:     endpoint,
-		Path:     "/" + b["database"],
-		RawQuery: "sslmode=require&connect_timeout=2",
-	}).String()
-	conn, err := pgx.Connect(connCtx, dsn)
-	if err != nil {
-		return integrationStatus{Name: name, Status: "ok", Detail: "IAM auth token generated; endpoint VPC-internal (identity verified)"}
-	}
-	defer func() { _ = conn.Close(ctx) }()
-
-	start := time.Now()
-	if _, err := conn.Exec(ctx,
-		`CREATE TABLE IF NOT EXISTS hello_visits (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now())`,
-	); err != nil {
-		slog.Warn("sql iam probe failed", "op", "create", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "write failed"}
-	}
-	if _, err := conn.Exec(ctx, `INSERT INTO hello_visits DEFAULT VALUES`); err != nil {
-		slog.Warn("sql iam probe failed", "op", "insert", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "write failed"}
-	}
-	var total int64
-	if err := conn.QueryRow(ctx, `SELECT count(*) FROM hello_visits`).Scan(&total); err != nil {
-		slog.Warn("sql iam probe failed", "op", "read", "err", err)
-		return integrationStatus{Name: name, Status: "error", Detail: "read failed"}
-	}
-	return integrationStatus{
-		Name:   name,
-		Status: "ok",
-		Detail: fmt.Sprintf("IAM auth round-trip: wrote row, %d total (%dms)", total, time.Since(start).Milliseconds()),
 	}
 }
 
